@@ -20,8 +20,11 @@ usage() {
 Usage: glados [options] [TEXT...]
 
 Speaks TEXT (or stdin) in the voice of GLaDOS from the Portal games.
+Run with no arguments in a terminal to open the interactive GLaDOS chat
+interface (glados-chat), or use --chat explicitly.
 
 Options:
+      --chat          Open the interactive GLaDOS chat interface
   -o, --output FILE   Output audio file (default: glados.wav)
                       Format follows the extension: .wav .mp3 .ogg .opus .flac .m4a
   -v, --voice NAME    Voice model: glados (default), glados-high
@@ -42,6 +45,20 @@ Examples:
   glados -v glados-high -p 0.97 "The test is complete." -o test.wav
 EOF
 }
+
+# Open the interactive chat TUI when launched with no arguments in a terminal,
+# or explicitly via --chat. Piped text and TTS options keep the original behavior.
+if [[ $# -gt 0 && "$1" == "--chat" ]]; then
+    shift
+    if [[ ! -x "$SCRIPT_DIR/glados-chat" ]]; then
+        echo "glados: chat interface not found at $SCRIPT_DIR/glados-chat" >&2
+        exit 1
+    fi
+    exec "$SCRIPT_DIR/glados-chat" "$@"
+fi
+if [[ $# -eq 0 && -t 0 && -t 1 && -x "$SCRIPT_DIR/glados-chat" ]]; then
+    exec "$SCRIPT_DIR/glados-chat"
+fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in

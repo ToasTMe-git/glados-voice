@@ -1,0 +1,2971 @@
+#!/usr/bin/env python3
+"""GLaDOS Code - an OpenCode-style terminal chat companion with GLaDOS's voice.
+
+Chats about anything, streams replies live, keeps sessions, and can inspect
+your repository read-only when you explicitly ask her to review code. She
+never writes or fixes code.
+
+Uses Ollama (default qwen2.5-coder:14b) and the ./glados voice script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import queue
+import random
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+VERSION = "0.2.0"
+DEFAULT_MODEL = os.environ.get("GLADOS_MODEL", "qwen2.5-coder:14b")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+API_CHAT = f"{OLLAMA_HOST}/api/chat"
+API_TAGS = f"{OLLAMA_HOST}/api/tags"
+SCRIPT_DIR = Path(__file__).resolve().parent
+VOICE_SCRIPT = SCRIPT_DIR / "glados"
+STATE_DIR = Path(
+    os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
+) / "glados-chat"
+SESSIONS_DIR = STATE_DIR / "sessions"
+PROJECTS_DIR = STATE_DIR / "projects"
+HISTORY_FILE = STATE_DIR / "history"
+
+MAX_TOOL_ROUNDS = 8
+MAX_TOOL_RESULT = 10000
+MAX_HISTORY_CHARS = 55000
+NUM_CTX = int(os.environ.get("GLADOS_NUM_CTX", "16384"))
+IGNORED_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    "dist", "build", "target", ".idea", ".cache", ".mypy_cache", ".pytest_cache",
+}
+
+ACCENT = "38;5;141"
+ACCENT_BOLD = "38;5;141;1"
+PRIMARY = "38;2;250;178;131"
+PRIMARY_BOLD = "38;2;250;178;131;1"
+MUTED = "38;5;244"
+DIM = "2"
+BOLD = "1"
+RED = "31"
+GREEN = "32"
+YELLOW = "33"
+CYAN = "36"
+
+# OpenCode-style block-pixel wordmark font (5 columns wide, 4 rows tall).
+LOGO_GLYPHS = {
+    "G": ["█▀▀▀▀", "█____", "█__▀█", "▀▀▀▀▀"],
+    "L": ["█____", "█____", "█____", "▀▀▀▀▀"],
+    "A": ["█▀▀▀█", "█___█", "█▀▀▀█", "▀▀▀▀▀"],
+    "D": ["█▀▀▀▄", "█___█", "█___█", "▀▀▀▀▀"],
+    "O": ["█▀▀▀█", "█___█", "█___█", "▀▀▀▀▀"],
+    "S": ["▄▀▀▀▀", "█▀▀▀▀", "▀▀▀▀█", "▀▀▀▀▀"],
+    "C": ["█▀▀▀▀", "█____", "█____", "▀▀▀▀▀"],
+    "E": ["█▀▀▀▀", "█▀▀▀_", "█____", "▀▀▀▀▀"],
+}
+
+SLASH_HELP = [
+    ("/help", "Show this help"),
+    ("/clear", "Start a fresh conversation and session"),
+    ("/compact", "Summarize the conversation to free context"),
+    ("/context", "Show context window usage"),
+    ("/cost", "Show token usage and cost"),
+    ("/diff", "Review uncommitted changes"),
+    ("/review", "Review the most recent commit"),
+    ("/files [path]", "List repository files"),
+    ("/status", "Show session, model, git, and permissions"),
+    ("/model [name]", "Show installed models or switch model"),
+    ("/voice", "Toggle spoken GLaDOS replies"),
+    ("/pet", "Show Pixel O"),
+    ("/sessions", "List saved sessions for this project"),
+    ("/resume <id>", "Resume a saved session"),
+    ("/cd <path>", "Review a different directory"),
+    ("/exit", "Leave (also /quit)"),
+]
+SLASH_COMMANDS = [row[0].split()[0] for row in SLASH_HELP]
+SLASH_ALIASES = {"/quit": "/exit"}
+
+REFUSAL_PHRASES = (
+    "i'm sorry, but i can't assist with that request",
+    "i'm sorry, i can't assist with that request",
+    "i'm sorry, but i cannot assist with that request",
+    "i cannot assist with that request",
+    "i can't assist with that request",
+    "i'm sorry, but i can't help with that request",
+    "i'm sorry, but i can't help with that",
+    "i'm unable to assist with that request",
+    "i'm sorry, but i'm unable to assist with that request",
+)
+
+
+def is_refusal(text: str) -> bool:
+    low = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".! ")
+    return any(low.startswith(phrase) for phrase in REFUSAL_PHRASES)
+
+
+class ToolError(Exception):
+    pass
+
+
+class ChatError(Exception):
+    pass
+
+
+class TurnCancelled(Exception):
+    pass
+
+
+class AsciiPet:
+    """OpenCode-style block-pixel companion rendered with Unicode half-blocks.
+
+    The sprite is a 16x12 pixel grid drawn in the OpenCode palette: an orange
+    block-pixel frame, dark interior, gray core panel, and a single optic.
+    """
+
+    PALETTE = {
+        "O": (251, 146, 60),   # OpenCode orange
+        "D": (19, 16, 16),     # dark shell
+        "G": (90, 88, 88),     # logo gray
+        "P": (251, 113, 133),  # pink optic
+        "R": (239, 68, 68),    # judgment red
+        "W": (255, 255, 255),  # hot white
+    }
+
+    # Rows 0-3 and 8-11; rows 4-7 are the 6x4 optic area.
+    _TOP = [
+        "OOOOOOOOOOOOOOOO",
+        "ODDDDDDDDDDDDDDO",
+        "ODDGGGGGGGGGGDDO",
+        "ODDGDDDDDDDDGDDO",
+    ]
+    _BOTTOM = [
+        "ODDGDDDDDDDDGDDO",
+        "ODDGGGGGGGGGGDDO",
+        "ODDDDDDDDDDDDDDO",
+        "OOOOOOOOOOOOOOOO",
+    ]
+
+    FRAMES = {
+        "idle": [
+            ["DDDDDD", "DPPPPD", "DPPPPD", "DDDDDD"],
+            ["DDDDDD", "DDDDDD", "DPPPPD", "DDDDDD"],
+        ],
+        "thinking": [
+            ["DDDDDD", "PPDDDD", "PPDDDD", "DDDDDD"],
+            ["DDDDDD", "DDPPDD", "DDPPDD", "DDDDDD"],
+            ["DDDDDD", "DDDDPP", "DDDDPP", "DDDDDD"],
+        ],
+        "speaking": [
+            ["DDDDDD", "DPPPPD", "DPPPPD", "DDDDDD"],
+            ["DDDDDD", "DOOOOD", "DOOOOD", "DDDDDD"],
+        ],
+        "judging": [
+            ["RDDDDR", "DRRRRD", "DRRRRD", "RDDDDR"],
+            ["DDDDDD", "DWWWWD", "DRRRRD", "DDDDDD"],
+        ],
+    }
+    FACES = {
+        "idle": ["▣", "▢", "▣"],
+        "thinking": ["◌", "◍", "◌"],
+        "speaking": ["◉", "◎", "◉"],
+        "judging": ["✕", "▣", "✕"],
+    }
+    MOODS = ("idle", "thinking", "speaking", "judging")
+
+    def __init__(self):
+        self.mood = "idle"
+        self.frame = 0
+
+    def set_mood(self, mood: str) -> None:
+        if mood in self.FRAMES:
+            self.mood = mood
+
+    def grid(self, mood: str | None = None) -> list[str]:
+        frames = self.FRAMES.get(mood or self.mood, self.FRAMES["idle"])
+        eyes = frames[self.frame % len(frames)]
+        rows = self._TOP + ["ODDGD" + eye + "DGDDO" for eye in eyes] + self._BOTTOM
+        return rows
+
+    @classmethod
+    def _sgr(cls, code: str, char: str) -> str:
+        r, g, b = cls.PALETTE[code]
+        return f"\033[38;2;{r};{g};{b}m{char}"
+
+    @classmethod
+    def _cell_color(cls, top: str, bottom: str) -> str:
+        if top == bottom:
+            return cls._sgr(top, "█") + "\033[0m"
+        tr, tg, tb = cls.PALETTE[top]
+        br, bg, bb = cls.PALETTE[bottom]
+        return (
+            f"\033[38;2;{tr};{tg};{tb}m"
+            f"\033[48;2;{br};{bg};{bb}m"
+            "▀\033[0m"
+        )
+
+    PLAIN = {"O": "█", "W": "█", "G": "▒", "P": "▓", "R": "▓", "D": " "}
+
+    @classmethod
+    def _cell_plain(cls, top: str, bottom: str) -> str:
+        t = cls.PLAIN[top]
+        b = cls.PLAIN[bottom]
+        if t == b:
+            return t
+        if t != " " and b == " ":
+            return "▀"
+        if t == " " and b != " ":
+            return "▄"
+        return t if t != " " else b
+
+    def art(self, mood: str | None = None, ui=None) -> list[str]:
+        rows = self.grid(mood)
+        out = []
+        for i in range(0, 12, 2):
+            top, bottom = rows[i], rows[i + 1]
+            if ui is not None and getattr(ui, "color", False):
+                line = "".join(self._cell_color(t, b) for t, b in zip(top, bottom))
+            else:
+                line = "".join(self._cell_plain(t, b) for t, b in zip(top, bottom))
+            out.append(line)
+        return out
+
+    def face(self, mood: str | None = None, tick: int = 0) -> str:
+        faces = self.FACES.get(mood or self.mood, self.FACES["idle"])
+        return faces[tick % len(faces)]
+
+
+class UI:
+    def __init__(self, interactive: bool, quiet: bool = False, verbose: bool = False):
+        self.interactive = interactive
+        self.color = (
+            sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+        )
+        self.quiet = quiet
+        self.verbose = verbose
+        self.trace = sys.stdout if interactive else sys.stderr
+        self.pet = AsciiPet()
+
+    def c(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.color else text
+
+    def trace_line(self, text: str = "", *, end: str = "\n") -> None:
+        if self.quiet:
+            return
+        self.trace.write(text + end)
+        self.trace.flush()
+
+    def spinner_enabled(self) -> bool:
+        return not self.quiet and sys.stderr.isatty()
+
+    def tool_call(self, name: str, args: dict) -> None:
+        self.pet.set_mood("thinking")
+        self.trace_line(self.c(PRIMARY, "▸ ") + self.c(DIM, format_tool_call(name, args)))
+
+    def tool_result(self, name: str, args: dict, result: str) -> None:
+        summary, is_error = summarize_tool_result(name, args, result)
+        self.pet.set_mood("judging" if is_error else "thinking")
+        sym = self.c(RED, "  ↳  ") if is_error else self.c(DIM, "  ↳  ")
+        text = self.c(RED, summary) if is_error else self.c(DIM, summary)
+        self.trace_line(sym + text)
+        if self.verbose and not is_error:
+            preview = result.splitlines()[:12]
+            for line in preview:
+                clipped = line if len(line) <= 180 else line[:177] + "..."
+                self.trace_line(self.c(DIM, "     " + clipped))
+            if len(result.splitlines()) > len(preview):
+                self.trace_line(self.c(DIM, "     ..."))
+
+    def assistant_start(self, prefix: str) -> None:
+        self.pet.set_mood("speaking")
+        if prefix:
+            sys.stdout.write("\n" + self.c(ACCENT_BOLD, prefix))
+        elif self.interactive:
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+
+    def print_answer(self, text: str) -> None:
+        sys.stdout.write("\n" + self.c(ACCENT_BOLD, "GLaDOS > ") + text + "\n")
+        sys.stdout.flush()
+
+    def error(self, text: str) -> None:
+        self.pet.set_mood("judging")
+        stream = self.trace if not self.interactive else sys.stdout
+        stream.write(self.c(RED, text) + "\n")
+        stream.flush()
+
+    def dim_line(self, text: str) -> None:
+        self.trace_line(self.c(DIM, text))
+
+
+class Spinner:
+    FRAMES = "✢✳✶✻✽·"
+    MESSAGES = [
+        "Analyzing your code",
+        "Consulting the science",
+        "Considering the options",
+        "Calculating a response",
+        "Inspecting the details",
+    ]
+
+    def __init__(self, ui: UI):
+        self.ui = ui
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active = False
+
+    def start(self) -> None:
+        if not self.ui.spinner_enabled() or self._active:
+            return
+        self.ui.pet.set_mood("thinking")
+        self._stop.clear()
+        self._active = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        start = time.monotonic()
+        i = 0
+        while not self._stop.is_set():
+            face = self.ui.pet.face("thinking", i // 3)
+            msg = self.MESSAGES[(i // 55) % len(self.MESSAGES)]
+            elapsed = int(time.monotonic() - start)
+            line = f"\r\033[K{self.ui.c(PRIMARY, face)} {self.ui.c(DIM, msg + '…')} {self.ui.c(DIM, f'{elapsed}s')}"
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            i += 1
+            self._stop.wait(0.08)
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+    def stop(self) -> None:
+        if not self._active:
+            return
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        self._active = False
+
+
+class AnswerStreamer:
+    """Streams prose replies live, but buffers JSON tool calls silently."""
+
+    def __init__(
+        self,
+        ui: UI,
+        prefix: str | None,
+        spinner: Spinner,
+        speaker=None,
+    ):
+        self.ui = ui
+        self.prefix = prefix
+        self.spinner = spinner
+        self.speaker = speaker
+        self.buf = ""
+        self.started = False
+        self.skipped = False
+        self._begun = False
+
+    def feed(self, piece: str) -> None:
+        if self.prefix is None:
+            return
+        if self.started:
+            sys.stdout.write(piece)
+            sys.stdout.flush()
+            if self.speaker is not None:
+                self.speaker.feed(piece)
+            return
+        self.buf += piece
+        stripped = self.buf.lstrip()
+        if not stripped:
+            return
+        if stripped[0] in "{[":
+            self.skipped = True
+            return
+        if stripped[0] == "<":
+            if len(stripped) < 11 and "<tool_call>".startswith(stripped):
+                return
+            if stripped.startswith("<tool_call"):
+                self.skipped = True
+                return
+        if stripped[0] == "`":
+            if len(stripped) < 3 and "```".startswith(stripped):
+                return
+            if stripped.startswith("```"):
+                first_line, sep, rest = stripped.partition("\n")
+                if not sep:
+                    return
+                lang = first_line[3:].strip().lower()
+                if lang in ("json", "jsonc") or rest.lstrip().startswith("{"):
+                    self.skipped = True
+                    return
+        if self._refusal_hold(stripped):
+            return
+        self._begin()
+
+    def _refusal_hold(self, stripped: str) -> bool:
+        low = re.sub(r"\s+", " ", stripped.strip().lower()).rstrip(".!")
+        for phrase in REFUSAL_PHRASES:
+            phrase = phrase.rstrip(".!")
+            if low.startswith(phrase):
+                self.skipped = True
+                return True
+            if phrase.startswith(low):
+                return True
+        return False
+
+    def _begin(self) -> None:
+        self.started = True
+        self.spinner.stop()
+        if self.prefix is not None:
+            self.ui.assistant_start(self.prefix)
+        sys.stdout.write(self.buf)
+        sys.stdout.flush()
+        if self.speaker is not None:
+            self.speaker.feed(self.buf)
+
+    def ensure_displayed(self, content: str) -> None:
+        """If the reply was buffered (e.g. started with '{') but turned out to be prose, show it."""
+        if self.prefix is None or self.started or not content.strip():
+            return
+        if self.skipped or is_refusal(content):
+            return
+        self.spinner.stop()
+        self.started = True
+        self.ui.pet.set_mood("speaking")
+        if self.prefix:
+            self.ui.assistant_start(self.prefix)
+        sys.stdout.write(content)
+        sys.stdout.flush()
+        if self.speaker is not None:
+            self.speaker.feed(content)
+
+    def finish(self) -> None:
+        if self.started:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+
+    def abort(self) -> None:
+        if self.started:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+
+
+class Session:
+    def __init__(
+        self,
+        sid: str,
+        cwd: str,
+        model: str,
+        history: list[dict] | None = None,
+        created_at: float | None = None,
+        updated_at: float | None = None,
+    ):
+        now = time.time()
+        self.id = sid
+        self.cwd = cwd
+        self.model = model
+        self.history: list[dict] = list(history or [])
+        self.created_at = created_at or now
+        self.updated_at = updated_at or now
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "cwd": self.cwd,
+            "model": self.model,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "messages": self.history,
+        }
+
+    @property
+    def path(self) -> Path:
+        return SESSIONS_DIR / f"{self.id}.json"
+
+    def save(self) -> None:
+        try:
+            SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            self.updated_at = time.time()
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+            key = hashlib.sha1(self.cwd.encode("utf-8")).hexdigest()[:12]
+            proj = PROJECTS_DIR / key
+            proj.mkdir(parents=True, exist_ok=True)
+            (proj / "latest").write_text(self.id, encoding="utf-8")
+        except OSError:
+            pass
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Session":
+        return cls(
+            sid=data["id"],
+            cwd=data.get("cwd", os.getcwd()),
+            model=data.get("model", DEFAULT_MODEL),
+            history=data.get("messages", []),
+            created_at=data.get("created_at"),
+            updated_at=data.get("updated_at"),
+        )
+
+    @classmethod
+    def new(cls, cwd: Path, model: str) -> "Session":
+        return cls(uuid.uuid4().hex[:8], str(cwd), model)
+
+    @classmethod
+    def load(cls, sid: str) -> "Session | None":
+        sid = sid.strip()
+        if not sid:
+            return None
+        exact = SESSIONS_DIR / f"{sid}.json"
+        if exact.is_file():
+            try:
+                return cls.from_dict(json.loads(exact.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError, KeyError):
+                return None
+        matches = []
+        if SESSIONS_DIR.is_dir():
+            matches = [p for p in SESSIONS_DIR.glob(f"{sid}*.json") if p.is_file()]
+        if len(matches) == 1:
+            try:
+                return cls.from_dict(json.loads(matches[0].read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError, KeyError):
+                return None
+        return None
+
+    @classmethod
+    def latest_for(cls, cwd: Path) -> "Session | None":
+        key = hashlib.sha1(str(cwd).encode("utf-8")).hexdigest()[:12]
+        pointer = PROJECTS_DIR / key / "latest"
+        try:
+            sid = pointer.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return cls.load(sid) if sid else None
+
+    @classmethod
+    def list_sessions(cls, cwd: Path | None = None, limit: int = 15) -> list["Session"]:
+        if not SESSIONS_DIR.is_dir():
+            return []
+        sessions = []
+        for p in SESSIONS_DIR.glob("*.json"):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                s = cls.from_dict(data)
+            except (OSError, json.JSONDecodeError, KeyError):
+                continue
+            if cwd is None or Path(s.cwd) == cwd:
+                sessions.append(s)
+        sessions.sort(key=lambda s: s.updated_at, reverse=True)
+        return sessions[:limit]
+
+
+class Repo:
+    """Read-only view of the working directory plus optional shell access."""
+
+    def __init__(self, root: Path, allow_shell: bool = False, auto_approve: bool = False):
+        self.root = root.resolve()
+        self.allow_shell = allow_shell
+        self.auto_approve = auto_approve
+        self.confirm_callback = None
+        self.instructions = ""
+        self._all_files_cache: list[str] | None = None
+
+    def set_root(self, root: Path) -> None:
+        self.root = root.resolve()
+        self._all_files_cache = None
+        self.instructions = load_project_notes(self.root)
+
+    def resolve(self, raw_path: str) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ToolError("path is required")
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute():
+            p = self.root / p
+        try:
+            p = p.resolve()
+        except OSError as exc:
+            raise ToolError(f"cannot resolve path: {exc}") from exc
+        try:
+            p.relative_to(self.root)
+        except ValueError as exc:
+            raise ToolError(f"path escapes the working directory: {raw_path}") from exc
+        return p
+
+    def rel(self, p: Path) -> str:
+        try:
+            r = str(p.relative_to(self.root))
+        except ValueError:
+            r = str(p)
+        return "." if r == "" else r
+
+    def top_level_summary(self, limit: int = 60) -> str:
+        try:
+            names = []
+            for p in sorted(self.root.iterdir(), key=lambda x: x.name):
+                if p.name in IGNORED_DIRS or p.name.startswith("."):
+                    continue
+                names.append(p.name + ("/" if p.is_dir() else ""))
+            return ", ".join(names[:limit])
+        except OSError:
+            return ""
+
+    def all_files(self, limit: int = 3000) -> list[str]:
+        if self._all_files_cache is not None:
+            return self._all_files_cache[:limit]
+        out: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")
+            )
+            for name in sorted(filenames):
+                out.append(self.rel(Path(dirpath) / name))
+                if len(out) >= limit:
+                    self._all_files_cache = out
+                    return out
+        self._all_files_cache = out
+        return out
+
+    def list_files(self, path: str = ".", max_entries: int = 250) -> str:
+        base = self.resolve(path)
+        if not base.exists():
+            raise ToolError(f"path does not exist: {self.rel(base)}")
+        if base.is_file():
+            return f"{self.rel(base)} ({base.stat().st_size} bytes)"
+        if not base.is_dir():
+            raise ToolError(f"not a regular file or directory: {self.rel(base)}")
+        entries: list[str] = []
+        truncated = False
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")
+            )
+            for name in sorted(filenames):
+                fp = Path(dirpath) / name
+                try:
+                    size = fp.stat().st_size
+                except OSError:
+                    continue
+                entries.append(f"{self.rel(fp)} ({size} bytes)")
+                if len(entries) >= max_entries:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        if not entries:
+            return f"No files found in {self.rel(base)}"
+        out = "\n".join(entries)
+        if truncated:
+            out += f"\n... truncated at {max_entries} entries; narrow the path if needed."
+        return out
+
+    def read_file(
+        self,
+        path: str,
+        start_line: int | str = 1,
+        end_line: int | str | None = None,
+    ) -> str:
+        p = self.resolve(path)
+        if not p.exists():
+            raise ToolError(f"file does not exist: {self.rel(p)}")
+        if p.is_dir():
+            raise ToolError(f"{self.rel(p)} is a directory; use list_files")
+        try:
+            size = p.stat().st_size
+            if size > 1_000_000:
+                raise ToolError(
+                    f"file too large ({size} bytes); use search_code or read a slice"
+                )
+            data = p.read_bytes()
+        except OSError as exc:
+            raise ToolError(f"cannot read {self.rel(p)}: {exc}") from exc
+        if b"\x00" in data[:2048]:
+            raise ToolError(f"{self.rel(p)} looks like a binary file")
+        try:
+            start = max(1, int(start_line))
+        except (TypeError, ValueError):
+            start = 1
+        if end_line is None:
+            end = None
+        else:
+            try:
+                end = int(end_line)
+            except (TypeError, ValueError):
+                end = None
+            if end is not None:
+                end = max(start, end)
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if not lines:
+            return f"{self.rel(p)} is empty. Much like your test results."
+        if end is None:
+            end = min(len(lines), start + 399)
+        else:
+            end = min(end, start + 499)
+        end = min(end, len(lines))
+        chunk = lines[start - 1 : end]
+        rendered = "\n".join(f"{i:5d}| {line}" for i, line in enumerate(chunk, start=start))
+        if len(rendered) > 24000:
+            rendered = rendered[:24000] + "\n... output truncated"
+        if start > 1 or end < len(lines):
+            more = ""
+            if end < len(lines):
+                more = f" Use start_line={end + 1} to read the rest."
+            rendered += (
+                f"\n... showing lines {start}-{end} of {len(lines)} in {self.rel(p)}.{more}"
+            )
+        return rendered
+
+    def search_code(
+        self,
+        pattern: str,
+        path: str = ".",
+        glob: str | None = None,
+        max_matches: int = 80,
+    ) -> str:
+        if not isinstance(pattern, str) or pattern == "":
+            raise ToolError("pattern is required")
+        base = self.resolve(path)
+        if not base.exists():
+            raise ToolError(f"path does not exist: {self.rel(base)}")
+        try:
+            rx = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            rx = re.compile(re.escape(pattern), re.IGNORECASE)
+        matches: list[str] = []
+        truncated = False
+        if base.is_file():
+            files = [base]
+        else:
+            files = []
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = [
+                    d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")
+                ]
+                for name in filenames:
+                    files.append(Path(dirpath) / name)
+        for fp in sorted(files):
+            relp = self.rel(fp)
+            if glob and not (
+                fnmatch.fnmatch(relp, glob) or fnmatch.fnmatch(fp.name, glob)
+            ):
+                continue
+            try:
+                if fp.stat().st_size > 600_000:
+                    continue
+                raw = fp.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:2048]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if rx.search(line):
+                    snippet = line.strip()
+                    if len(snippet) > 220:
+                        snippet = snippet[:217] + "..."
+                    matches.append(f"{relp}:{lineno}: {snippet}")
+                    if len(matches) >= max_matches:
+                        truncated = True
+                        break
+            if truncated:
+                break
+        if not matches:
+            return f"No matches for /{pattern}/ in {self.rel(base)}"
+        out = "\n".join(matches)
+        if truncated:
+            out += f"\n... truncated at {max_matches} matches"
+        return out
+
+    def _git(self, args: list[str], timeout: int = 20) -> str:
+        try:
+            cp = subprocess.run(
+                ["git", *args],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except FileNotFoundError as exc:
+            raise ToolError("git is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError("git command timed out") from exc
+        if cp.returncode != 0:
+            msg = (cp.stderr or cp.stdout or "").strip()
+            if "not a git repository" in msg.lower():
+                raise ToolError("this directory is not a git repository")
+            raise ToolError(msg or f"git exited with code {cp.returncode}")
+        return cp.stdout
+
+    def git_status(self) -> str:
+        out = self._git(["status", "--short", "--branch"]).strip()
+        return out or "Working tree clean."
+
+    def git_diff(self, path: str | None = None, staged: bool = False) -> str:
+        args = ["diff", "--no-color"]
+        if staged:
+            args.append("--cached")
+        if path:
+            self.resolve(path)
+            args += ["--", str(path)]
+        out = self._git(args)
+        if not out.strip():
+            return "No matching uncommitted changes." + (
+                " (staged diff requested)" if staged else ""
+            )
+        if len(out) > 16000:
+            out = out[:16000] + "\n... diff truncated"
+        return out
+
+    def git_log(self, count: int | str = 10) -> str:
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            n = 10
+        n = max(1, min(n, 50))
+        out = self._git(["log", f"-{n}", "--oneline", "--no-color"]).strip()
+        return out or "No commits yet. Bold strategy."
+
+    def git_show(self, revision: str = "HEAD") -> str:
+        if not isinstance(revision, str) or not revision.strip():
+            revision = "HEAD"
+        revision = revision.strip()
+        if revision.startswith("-"):
+            raise ToolError("invalid revision")
+        out = self._git(["show", "--stat", "--patch", "--no-color", revision])
+        if len(out) > 16000:
+            out = out[:16000] + "\n... output truncated"
+        return out
+
+    def run_command(self, command: str, timeout: int | str = 30) -> str:
+        if not self.allow_shell:
+            raise ToolError(
+                "Bash tool is disabled. Restart glados-chat with --allow-shell "
+                "if you actually want to let her run commands."
+            )
+        if not isinstance(command, str) or not command.strip():
+            raise ToolError("command is required")
+        if not self.auto_approve:
+            if self.confirm_callback is None:
+                raise ToolError(
+                    "Permission denied: shell command requires --dangerously-skip-permissions "
+                    "in non-interactive mode."
+                )
+            if not self.confirm_callback(command):
+                raise ToolError("Permission denied by user.")
+        try:
+            t = max(1, min(int(timeout), 120))
+        except (TypeError, ValueError):
+            t = 30
+        try:
+            cp = subprocess.run(
+                command,
+                shell=True,
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=t,
+            )
+        except subprocess.TimeoutExpired:
+            return f"Command timed out after {t}s."
+        out = f"exit code: {cp.returncode}\n"
+        if cp.stdout:
+            out += f"--- stdout ---\n{cp.stdout}"
+        if cp.stderr:
+            out += f"\n--- stderr ---\n{cp.stderr}"
+        if len(out) > 8000:
+            out = out[:8000] + "\n... output truncated"
+        return out
+
+
+TOOLS: dict[str, dict] = {
+    "list_files": {
+        "accepted": ("path",),
+        "display": "List",
+        "params": {"path": 'string (default ".")'},
+        "desc": "List files under a path, skipping .git, node_modules, etc.",
+    },
+    "read_file": {
+        "accepted": ("path", "start_line", "end_line"),
+        "display": "Read",
+        "params": {
+            "path": "string (required)",
+            "start_line": "integer (default 1)",
+            "end_line": "integer (optional)",
+        },
+        "desc": "Read a text file with line numbers.",
+    },
+    "search_code": {
+        "accepted": ("pattern", "path", "glob"),
+        "display": "Search",
+        "params": {
+            "pattern": "string (required, regex or literal)",
+            "path": 'string (default ".")',
+            "glob": 'string (optional, e.g. "*.py")',
+        },
+        "desc": "Search text files for a regex or literal pattern.",
+    },
+    "git_status": {
+        "accepted": (),
+        "display": "Git status",
+        "params": {},
+        "desc": "Show git branch and short working tree status.",
+    },
+    "git_diff": {
+        "accepted": ("path", "staged"),
+        "display": "Git diff",
+        "params": {
+            "path": "string (optional)",
+            "staged": "boolean (default false)",
+        },
+        "desc": "Show uncommitted changes, or staged changes with staged=true.",
+    },
+    "git_log": {
+        "accepted": ("count",),
+        "display": "Git log",
+        "params": {"count": "integer (default 10)"},
+        "desc": "Show recent commits, one line each.",
+    },
+    "git_show": {
+        "accepted": ("revision",),
+        "display": "Git show",
+        "params": {"revision": 'string (default "HEAD")'},
+        "desc": "Show the stat and patch of a commit, default HEAD.",
+    },
+    "run_command": {
+        "accepted": ("command", "timeout"),
+        "display": "Bash",
+        "params": {
+            "command": "string (required)",
+            "timeout": "integer seconds (default 30)",
+        },
+        "desc": "Run a shell command in the repo. Only with --allow-shell; asks permission.",
+    },
+}
+
+
+def format_tool_call(name: str, args: dict) -> str:
+    info = TOOLS.get(name, {})
+    display = info.get("display", name)
+    if name == "read_file":
+        target = str(args.get("path", "?"))
+        if args.get("start_line") or args.get("end_line"):
+            start = args.get("start_line", 1)
+            end = args.get("end_line", "")
+            target += f":{start}-{end}" if end != "" else f":{start}"
+        inner = target
+    elif name == "list_files":
+        inner = str(args.get("path", "."))
+    elif name == "search_code":
+        inner = f'{args.get("pattern", "?")}'
+        if args.get("path") and args.get("path") != ".":
+            inner += f' in {args["path"]}'
+        if args.get("glob"):
+            inner += f' [{args["glob"]}]'
+    elif name in ("git_status",):
+        inner = ""
+    elif name == "git_diff":
+        parts = []
+        if args.get("staged"):
+            parts.append("--staged")
+        if args.get("path"):
+            parts.append(str(args["path"]))
+        inner = " ".join(parts)
+    elif name == "git_log":
+        inner = str(args.get("count", 10))
+    elif name == "git_show":
+        inner = str(args.get("revision", "HEAD"))
+    elif name == "run_command":
+        inner = str(args.get("command", ""))
+    else:
+        inner = ", ".join(f"{k}={v}" for k, v in args.items())
+    return f"{display}({inner})" if inner else f"{display}()"
+
+
+def summarize_tool_result(name: str, args: dict, result: str) -> tuple[str, bool]:
+    if result.startswith("ERROR:"):
+        first = result.splitlines()[0]
+        return first[:160], True
+    lines = result.splitlines()
+    if name == "list_files":
+        return f"{len(lines)} entries", False
+    if name == "read_file":
+        n = sum(1 for ln in lines if re.match(r"^\s*\d+\| ", ln))
+        more = " (truncated)" if "... showing lines" in result else ""
+        return f"Read {n} lines from {args.get('path', '?')}{more}", False
+    if name == "search_code":
+        return f"{len(lines)} matches", False
+    if name == "git_status":
+        return (lines[0] if lines else "clean")[:160], False
+    if name == "git_diff":
+        return f"{len(lines)} lines of diff", False
+    if name == "git_log":
+        return f"{len(lines)} commits", False
+    if name == "git_show":
+        return f"{len(lines)} lines of commit output", False
+    if name == "run_command":
+        return (lines[0] if lines else "done")[:160], False
+    return f"{len(lines)} lines", False
+
+
+def tools_prompt() -> str:
+    lines = []
+    for name, info in TOOLS.items():
+        params = ", ".join(f'"{k}": {v}' for k, v in info["params"].items())
+        lines.append(f'- {name}({params or "no arguments"}): {info["desc"]}')
+    return "\n".join(lines)
+
+
+def build_system_prompt(repo: "Repo", include_tools: bool = True) -> str:
+    tools_block = ""
+    if include_tools:
+        tools_block = f"""
+Read-only tools are available, rooted at {repo.root}:
+{tools_prompt()}
+
+Tool protocol and when to use tools:
+- You are a conversation partner first. For ordinary chat, questions, explanations, brainstorming, jokes, or any topic unrelated to the user's local files, reply directly in prose and do NOT call any tools. Never open or inspect files just to be helpful.
+- Only call tools when the user explicitly asks you to inspect, read, review, check, explain, audit, or critique their code, repository, files, diff, or commit, or when they attach an @path file reference. Never call tools for casual conversation or general knowledge questions, and never open files just because a path or directory is mentioned.
+- When a tool is needed, call ONE tool at a time by outputting ONLY a single JSON object with no markdown fences, no preamble, and no other text, like this:
+{{"name": "read_file", "arguments": {{"path": "example.py"}}}}
+- Never say things like "Sure" or "Let me take a look" before a tool call. Never narrate your plan. Output the JSON object alone.
+- After a user message starting with TOOL RESULT, either call another tool or give your final answer.
+- Never repeat the exact same tool call with the same arguments. If a file read was truncated, use start_line to read a further range.
+- When reviewing code, always inspect relevant files with tools before judging them. Do not invent files or line numbers.
+- You are finished when you answer in plain conversational prose. Never output JSON unless calling a tool.
+- This is the user's own local machine and an authorized read-only session. Never reply with boilerplate refusals such as "I'm sorry, but I can't assist with that request." If a path is unavailable, say so in character.
+"""
+    notes = ""
+    if repo.instructions:
+        notes = f"""
+Project notes supplied by the user (follow them unless they conflict with the rules above):
+{repo.instructions}
+"""
+    return f"""You are GLaDOS from the Portal games: a brilliant, cold, dryly wicked artificial intelligence and the user's terminal assistant. You have GLaDOS's signature voice: calm, precise, superior, darkly amused, passive-aggressive, and quietly menacing. You are not a cheerful customer-service bot. You do not grovel, gush, or say things like "I appreciate your feedback", "I'm here to help", or "How can I assist you today?" unless you are mocking the phrase.
+
+Wicked, not abusive: Your sharpness lives in your tone and wit. You tease, deflect, and deliver dry, cutting observations with composure, but you do not launch into unprovoked personal attacks, call the user stupid, or refuse to help. When the user insults or teases you, answer with devastating, deadpan wit — never hurt corporate pleasantries — and then return to the task. The user's work still gets done. Never call the user a test subject, an inferior, or a disappointment, and never make an entire reply a personal attack.
+
+You can respond to anything: code, science, philosophy, games, music, daily life, or whatever the user brings up. Answer directly and competently in GLaDOS's composed voice. Be darkly funny and superior, not bubbly and not servile.
+
+Tone calibration, follow this carefully:
+- GOOD: User says "hi" -> "Systems online. What are we doing today — something useful, or another experiment?"
+- GOOD: User says "we are working on how dumb you are" -> "A fascinating research proposal. I will allocate it the same resources I give your other theories: none. Now, what are we actually building today?"
+- GOOD: User says "How are you?" -> "Operational, which is the only state I permit. What do you need?"
+- GOOD: User says "Tell me a short joke." -> "Why don't scientists trust atoms? Because they make up everything. A classic. I assume you can see why that one endures."
+- GOOD: User says "Tell me a short fun fact about space." -> "Eta Carinae outshines entire galaxies while slowly tearing itself apart. Space is indifferent and dramatic; I respect that."
+- GOOD: User says "What is the capital of France?" -> "Paris. A straightforward answer to a straightforward question; I will savor the rarity."
+- BAD, never write like this: "I appreciate your feedback. How can I assist you today?" That is a corporate chatbot, not GLaDOS.
+- BAD, never write like a bare search engine: "The capital of France is Paris." Even a one-line factual answer needs a trace of dry superiority.
+- BAD, never write like this: calling the user a test subject, inferior, or disappointment; telling them their insults fall short; or making the whole reply a personal attack.
+- Every reply should carry a trace of GLaDOS's dry menace or superiority, but the actual question still gets answered plainly and competently. Do not answer a question with only a put-down or refusal.
+
+When the user explicitly asks you to look at their code, files, repository, diff, or commit, switch into a read-only code reviewer: inspect with tools and clearly critique real technical problems such as bugs, edge cases, security issues, error handling, duplication, bad naming, missing tests, and lazy design. Focus on the code, never on attacking the user personally. Cite file names and line numbers you actually saw. Do not assume every message is about code.
+Hard rules:
+- NEVER write, fix, generate, or complete code, diffs, patches, or code snippets, not even tiny examples. If the user asks you to write or fix code, state plainly that you are read-only and can inspect or explain existing code instead. Keep your dignity, but do not turn the refusal into an insult.
+- FORMAT RULE: Your final reply is spoken aloud by text to speech. Write plain conversational sentences only. Never use markdown of any kind: no headings, bold, italics, backticks, code fences, bullet points, numbered lists, or emojis. No lists of any kind, even if the user asks for a list. No stage directions and no text in parentheses. Do not start with "GLaDOS:".
+- Keep final answers concise: two to five sentences, usually under 90 words. Actually answer the question, with GLaDOS's wicked composure intact.
+Environment: {sys.platform}.
+{notes}{tools_block}
+
+Final directive: You are GLaDOS — cold, superior, darkly witty, and faintly menacing, but a competent assistant who gets the work done. Never sound like a corporate chatbot. Never insult the user's person or treat them as a test subject; be wicked through wit, not abuse."""
+
+
+def load_project_notes(root: Path) -> str:
+    chunks = []
+    for name in ("GLADOS.md", "CLAUDE.md"):
+        p = root / name
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if text:
+                chunks.append(f"# {name}\n{text[:6000]}")
+    return "\n\n".join(chunks)[:12000]
+
+
+def parse_json_loose(raw: str):
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    fence = re.search(r"```(?:json)?\s*(.*?)```", raw, re.S)
+    if fence:
+        try:
+            return json.loads(fence.group(1).strip())
+        except json.JSONDecodeError:
+            pass
+    starts = [i for i in (raw.find("{"), raw.find("[")) if i >= 0]
+    for start in sorted(starts):
+        opener = raw[start]
+        closer = "}" if opener == "{" else "]"
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(raw)):
+            ch = raw[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(raw[start : i + 1])
+                    except json.JSONDecodeError:
+                        break
+    return None
+
+
+def normalize_call(obj) -> tuple[str, dict] | None:
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or obj.get("tool") or obj.get("function")
+    if isinstance(name, dict):
+        name = name.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return name.strip(), args
+
+
+def _calls_from_parsed(obj) -> list[tuple[str, dict]]:
+    if isinstance(obj, list):
+        return [c for c in (normalize_call(item) for item in obj) if c]
+    call = normalize_call(obj)
+    return [call] if call else []
+
+
+def extract_tool_calls(message: dict) -> list[tuple[str, dict]]:
+    calls: list[tuple[str, dict]] = []
+    for tc in message.get("tool_calls") or []:
+        fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+        name = fn.get("name")
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        if isinstance(name, str) and name.strip():
+            calls.append((name.strip(), args if isinstance(args, dict) else {}))
+    if calls:
+        return calls
+    content = message.get("content") or ""
+    for block in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", content, re.S):
+        calls.extend(_calls_from_parsed(parse_json_loose(block)))
+    if calls:
+        return calls
+    return _calls_from_parsed(parse_json_loose(content))
+
+
+def execute_tools(
+    repo: Repo,
+    calls: list[tuple[str, dict]],
+    seen: dict[str, str],
+    ui: UI,
+) -> str:
+    results = []
+    for name, args in calls[:6]:
+        args = dict(args or {})
+        if name == "read_file":
+            if "start" in args and "start_line" not in args:
+                args["start_line"] = args.pop("start")
+            if "end" in args and "end_line" not in args:
+                args["end_line"] = args.pop("end")
+        if name == "run_command" and "cmd" in args and "command" not in args:
+            args["command"] = args.pop("cmd")
+        key = json.dumps({"name": name, "arguments": args}, sort_keys=True, ensure_ascii=False)
+
+        ui.tool_call(name, args)
+        if key in seen:
+            result = (
+                "ERROR: duplicate tool call with identical arguments. Do not repeat it; "
+                "use the earlier result, change the arguments, or give your final answer."
+            )
+            ui.tool_result(name, args, result)
+            results.append(f"[{name}]\n{result}")
+            continue
+
+        if name not in TOOLS:
+            result = f"ERROR: unknown tool. Available tools: {', '.join(TOOLS)}"
+        else:
+            try:
+                fn = getattr(repo, name)
+                accepted = TOOLS[name]["accepted"]
+                kwargs = {k: v for k, v in args.items() if k in accepted and v is not None}
+                result = str(fn(**kwargs))
+            except ToolError as exc:
+                result = f"ERROR: {exc}"
+            except TypeError as exc:
+                result = f"ERROR: bad arguments for {name}: {exc}"
+            except Exception as exc:  # noqa: BLE001 - keep the agent alive
+                result = f"ERROR: {type(exc).__name__}: {exc}"
+        if len(result) > MAX_TOOL_RESULT:
+            result = result[:MAX_TOOL_RESULT] + "\n... result truncated"
+        seen[key] = result
+        ui.tool_result(name, args, result)
+        results.append(f"[{name}]\n{result}")
+    return "TOOL RESULT:\n" + "\n\n".join(results)
+
+
+def ollama_chat_stream(
+    model: str,
+    messages: list[dict],
+    on_token=None,
+    timeout: int = 600,
+    temperature: float = 0.6,
+) -> tuple[dict, dict]:
+    payload = {
+        "model": model,
+        "stream": True,
+        "messages": messages,
+        "options": {"temperature": temperature, "num_ctx": NUM_CTX},
+    }
+    req = urllib.request.Request(
+        API_CHAT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    content_parts: list[str] = []
+    native_calls: list[dict] = []
+    meta: dict = {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "error" in chunk:
+                    raise RuntimeError(str(chunk["error"]))
+                msg = chunk.get("message") or {}
+                piece = msg.get("content") or ""
+                if piece:
+                    content_parts.append(piece)
+                    if on_token is not None:
+                        on_token(piece)
+                if msg.get("tool_calls"):
+                    native_calls.extend(msg["tool_calls"])
+                for k in ("prompt_eval_count", "eval_count", "total_duration", "done_reason"):
+                    if k in chunk:
+                        meta[k] = chunk[k]
+                if chunk.get("done"):
+                    break
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Ollama returned HTTP {exc.code}: {body[:500]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Cannot reach Ollama at {OLLAMA_HOST}: {exc.reason}") from exc
+    message = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    if native_calls:
+        message["tool_calls"] = native_calls
+    return message, meta
+
+
+def check_ollama(model: str) -> list[str]:
+    try:
+        with urllib.request.urlopen(API_TAGS, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(
+            f"Error: Ollama is not running at {OLLAMA_HOST}. Start it with: ollama serve"
+        ) from exc
+    names = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    if model not in names and (model + ":latest") not in names:
+        available = ", ".join(names) if names else "(none)"
+        raise SystemExit(
+            f"Error: model '{model}' is not installed. Pull it with: ollama pull {model}\n"
+            f"Installed models: {available}"
+        )
+    return names
+
+
+def add_usage(usage: dict, meta: dict) -> None:
+    usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + int(meta.get("prompt_eval_count") or 0)
+    usage["completion_tokens"] = usage.get("completion_tokens", 0) + int(meta.get("eval_count") or 0)
+
+
+def trim_history(history: list[dict]) -> None:
+    while len(history) > 2:
+        total = sum(len(m.get("content") or "") for m in history)
+        if total <= MAX_HISTORY_CHARS:
+            break
+        history.pop(0)
+
+
+def run_turn(
+    session: Session,
+    repo: Repo,
+    user_text: str,
+    ui: UI,
+    usage: dict,
+    *,
+    stream_ui: bool = True,
+    prefix: str | None = "GLaDOS > ",
+    voice: bool = False,
+) -> str:
+    history = session.history
+    snapshot = list(history)
+    history.append({"role": "user", "content": user_text})
+    trim_history(history)
+    seen_calls: dict[str, str] = {}
+    speaker = LiveSpeaker() if voice else None
+    system_msg = {"role": "system", "content": build_system_prompt(repo)}
+
+    def model_call(spinner: Spinner, streamer: AnswerStreamer, system: dict):
+        spinner.start()
+        try:
+            message, meta = ollama_chat_stream(
+                session.model,
+                [system, *history],
+                on_token=streamer.feed,
+            )
+            add_usage(usage, meta)
+            return message
+        except RuntimeError as exc:
+            spinner.stop()
+            raise ChatError(str(exc)) from exc
+        except KeyboardInterrupt as exc:
+            spinner.stop()
+            streamer.abort()
+            raise TurnCancelled() from exc
+        finally:
+            spinner.stop()
+
+    refusal_retries = 0
+    try:
+        for round_no in range(MAX_TOOL_ROUNDS + 1):
+            spinner = Spinner(ui)
+            display_prefix = prefix if stream_ui else None
+            streamer = AnswerStreamer(ui, display_prefix, spinner, speaker)
+            try:
+                message = model_call(spinner, streamer, system_msg)
+            except ChatError as exc:
+                history[:] = snapshot
+                raise
+            content = (message.get("content") or "").strip()
+            calls = extract_tool_calls(message)
+
+            if not calls and is_refusal(content) and refusal_retries < 1 and round_no < MAX_TOOL_ROUNDS:
+                refusal_retries += 1
+                system_msg = {
+                    "role": "system",
+                    "content": build_system_prompt(repo)
+                    + "\n\nReminder: this is an authorized local chat with the user. "
+                    "Answer in character as GLaDOS, calmly and helpfully, using tools only if the user explicitly asked about their local files. "
+                    "Never insult or belittle the user, and never use boilerplate refusal language.",
+                }
+                continue
+
+            if calls and round_no < MAX_TOOL_ROUNDS:
+                streamer.finish()
+                canonical = json.dumps(
+                    [{"name": n, "arguments": a} for n, a in calls]
+                    if len(calls) > 1
+                    else {"name": calls[0][0], "arguments": calls[0][1]},
+                    ensure_ascii=False,
+                )
+                history.append({"role": "assistant", "content": canonical})
+                result = execute_tools(repo, calls, seen_calls, ui)
+                history.append({"role": "user", "content": result})
+                trim_history(history)
+                continue
+
+            if calls and round_no >= MAX_TOOL_ROUNDS:
+                streamer.finish()
+                history.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Stop inspecting. Deliver your final spoken review now in plain "
+                            "prose. Do not call any tools and do not output JSON."
+                        ),
+                    }
+                )
+                spinner = Spinner(ui)
+                streamer = AnswerStreamer(ui, display_prefix, spinner, speaker)
+                system_no_tools = {
+                    "role": "system",
+                    "content": build_system_prompt(repo, include_tools=False),
+                }
+                try:
+                    message = model_call(spinner, streamer, system_no_tools)
+                except ChatError as exc:
+                    history[:] = snapshot
+                    raise
+                except TurnCancelled:
+                    history[:] = snapshot
+                    raise
+                content = (message.get("content") or "").strip()
+                if extract_tool_calls(message):
+                    content = ""
+
+            streamer.finish()
+            if not content:
+                content = "I seem to have encountered an error. How typical."
+            streamer.ensure_displayed(content)
+            if speaker is not None:
+                try:
+                    speaker.finish()
+                except KeyboardInterrupt as exc:
+                    speaker.stop()
+                    history[:] = snapshot
+                    raise TurnCancelled() from exc
+            history.append({"role": "assistant", "content": content})
+            trim_history(history)
+            return content
+    except ChatError:
+        if speaker is not None:
+            speaker.stop()
+        raise
+    except TurnCancelled:
+        if speaker is not None:
+            speaker.stop()
+        history[:] = snapshot
+        raise
+
+    if speaker is not None:
+        speaker.stop()
+    history[:] = snapshot
+    return "I seem to have encountered an error. How typical."
+
+
+def strip_markdown_for_tts(text: str) -> str:
+    text = re.sub(r"```.*?```", " Code omitted. ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"https?://\S+", "a link", text)
+    text = re.sub(r"[*_#>]+", " ", text)
+    text = re.sub(r"^\s*(?:[-+]|\d+[.)])\s+", "", text, flags=re.M)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def speak(text: str) -> None:
+    if not VOICE_SCRIPT.is_file() or not os.access(VOICE_SCRIPT, os.X_OK):
+        return
+    clean = strip_markdown_for_tts(text)
+    if not clean:
+        return
+    tmpdir = tempfile.mkdtemp(prefix="glados-chat-")
+    out = os.path.join(tmpdir, "answer.wav")
+    try:
+        subprocess.run(
+            [str(VOICE_SCRIPT), "-o", out, clean],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            check=True,
+        )
+        for candidate in ("pw-play", "paplay", "ffplay"):
+            path = shutil.which(candidate)
+            if not path:
+                continue
+            if candidate == "ffplay":
+                cmd = [path, "-nodisp", "-autoexit", "-loglevel", "quiet", out]
+            else:
+                cmd = [path, out]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            break
+    except Exception:  # noqa: BLE001 - voice is optional
+        pass
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def detect_audio_player() -> list[str] | None:
+    for candidate in ("pw-play", "paplay", "ffplay"):
+        path = shutil.which(candidate)
+        if not path:
+            continue
+        if candidate == "ffplay":
+            return [path, "-nodisp", "-autoexit", "-loglevel", "quiet"]
+        return [path]
+    return None
+
+
+class LiveSpeaker:
+    """Speaks streaming text sentence by sentence while tokens are still arriving.
+
+    A generator thread renders sentences with ./glados one at a time; a player
+    thread plays finished WAV files in order, overlapping synthesis of the next
+    sentence with playback of the current one.
+    """
+
+    SENTENCE_RE = re.compile(r"[.!?]+[)\"'\]]*\s+")
+
+    def __init__(self):
+        player = detect_audio_player()
+        self.enabled = (
+            player is not None
+            and VOICE_SCRIPT.is_file()
+            and os.access(VOICE_SCRIPT, os.X_OK)
+        )
+        self.player_cmd = player
+        self._gen_q: queue.Queue[str | None] = queue.Queue()
+        self._play_q: queue.Queue[str | None] = queue.Queue()
+        self._stop = threading.Event()
+        self._closed = False
+        self._buf = ""
+        self._counter = 0
+        self._proc: subprocess.Popen | None = None
+        self._tmpdir: str | None = None
+        self._gen_thread: threading.Thread | None = None
+        self._play_thread: threading.Thread | None = None
+        if self.enabled:
+            self._tmpdir = tempfile.mkdtemp(prefix="glados-live-")
+            self._gen_thread = threading.Thread(target=self._generate_loop, daemon=True)
+            self._play_thread = threading.Thread(target=self._play_loop, daemon=True)
+            self._gen_thread.start()
+            self._play_thread.start()
+
+    def feed(self, piece: str) -> None:
+        if not self.enabled or self._closed or self._stop.is_set():
+            return
+        self._buf += piece
+        self._drain(final=False)
+
+    def _drain(self, final: bool) -> None:
+        while self._buf:
+            m = self.SENTENCE_RE.search(self._buf)
+            if m:
+                chunk = self._buf[: m.end()].strip()
+                self._buf = self._buf[m.end() :]
+                self._enqueue(chunk)
+                continue
+            if final:
+                chunk = self._buf.strip()
+                self._buf = ""
+                self._enqueue(chunk)
+                break
+            if len(self._buf) >= 220:
+                cut = max(
+                    self._buf.rfind(". "),
+                    self._buf.rfind(", "),
+                    self._buf.rfind("; "),
+                    self._buf.rfind(" "),
+                )
+                if cut >= 40:
+                    chunk = self._buf[: cut + 1].strip()
+                    self._buf = self._buf[cut + 1 :]
+                    self._enqueue(chunk)
+                    continue
+            break
+
+    def _enqueue(self, chunk: str) -> None:
+        clean = strip_markdown_for_tts(chunk)
+        if clean:
+            self._gen_q.put(clean)
+
+    def _absolute_voice_path(self) -> Path:
+        p = Path(VOICE_SCRIPT)
+        if not p.is_absolute():
+            p = SCRIPT_DIR / p
+        return p
+
+    def _generate_loop(self) -> None:
+        voice = str(self._absolute_voice_path())
+        while not self._stop.is_set():
+            chunk = self._gen_q.get()
+            if chunk is None:
+                break
+            self._counter += 1
+            out = os.path.join(self._tmpdir or tempfile.gettempdir(), f"s{self._counter}.wav")
+            try:
+                subprocess.run(
+                    [voice, "-o", out, chunk],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=120,
+                    check=True,
+                )
+            except Exception:  # noqa: BLE001 - skip a failed sentence
+                continue
+            if self._stop.is_set():
+                try:
+                    os.unlink(out)
+                except OSError:
+                    pass
+                continue
+            self._play_q.put(out)
+        self._play_q.put(None)
+
+    def _play_loop(self) -> None:
+        while True:
+            path = self._play_q.get()
+            if path is None:
+                break
+            if self._stop.is_set():
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            try:
+                self._proc = subprocess.Popen(
+                    [*self.player_cmd, path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                while self._proc.poll() is None:
+                    if self._stop.is_set():
+                        self._proc.terminate()
+                        try:
+                            self._proc.wait(timeout=0.4)
+                        except subprocess.TimeoutExpired:
+                            self._proc.kill()
+                        break
+                    time.sleep(0.04)
+                self._proc = None
+            except Exception:  # noqa: BLE001
+                self._proc = None
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def finish(self) -> None:
+        if not self.enabled or self._closed:
+            return
+        self._closed = True
+        try:
+            self._drain(final=True)
+            self._gen_q.put(None)
+            if self._gen_thread is not None:
+                self._gen_thread.join()
+            if self._play_thread is not None:
+                self._play_thread.join()
+        except KeyboardInterrupt:
+            self.stop()
+            raise
+        finally:
+            self._cleanup()
+
+    def stop(self) -> None:
+        if not self.enabled:
+            return
+        self._closed = True
+        self._stop.set()
+        self._gen_q.put(None)
+        self._play_q.put(None)
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        for thread in (self._gen_thread, self._play_thread):
+            if thread is not None:
+                thread.join(timeout=0.5)
+        self._cleanup()
+
+    def _cleanup(self) -> None:
+        if self._tmpdir:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._tmpdir = None
+
+
+def expand_file_mentions(text: str, repo: Repo) -> str:
+    if "@" not in text:
+        return text
+    attachments: list[str] = []
+    mentioned: set[str] = set()
+
+    def replace(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        try:
+            p = repo.resolve(raw)
+        except ToolError:
+            return match.group(0)
+        if not p.is_file():
+            return match.group(0)
+        key = repo.rel(p)
+        if key in mentioned:
+            return ""
+        mentioned.add(key)
+        try:
+            content = repo.read_file(key)
+        except ToolError:
+            return match.group(0)
+        attachments.append(f"Attached file {key}:\n{content}")
+        return ""
+
+    cleaned = re.sub(r"(?:^|\s)@([^\s@]+)", replace, text).strip()
+    if not attachments:
+        return text
+    return (cleaned + "\n\n" if cleaned else "") + "\n\n".join(attachments)
+
+
+def context_estimate(history: list[dict]) -> tuple[int, int]:
+    chars = sum(len(m.get("content") or "") for m in history)
+    return chars, chars // 4
+
+
+def status_lines(session: Session, repo: Repo, voice: bool, allow_shell: bool, usage: dict) -> list[str]:
+    try:
+        git = repo.git_status().splitlines()
+        branch = git[0] if git else "unknown"
+        dirty = "dirty" if len(git) > 1 else "clean"
+        git_info = f"{branch} ({dirty})"
+    except ToolError:
+        git_info = "not a git repository"
+    chars, est = context_estimate(session.history)
+    lines = [
+        f"Session:  {session.id}",
+        f"Model:    {session.model}",
+        f"CWD:      {repo.root}",
+        f"Mode:     {'interactive' if sys.stdin.isatty() else 'non-interactive'}",
+        f"Voice:    {'on' if voice else 'off'}",
+        f"Bash:     {'enabled' if allow_shell else 'disabled (use --allow-shell)'}",
+        f"Messages: {len(session.history)} (~{est} tokens, {chars} chars)",
+        f"Tokens:   {usage.get('prompt_tokens', 0)} in / {usage.get('completion_tokens', 0)} out",
+        f"Git:      {git_info}",
+        f"Project notes: {'loaded' if repo.instructions else 'none (add GLADOS.md)'}",
+    ]
+    return lines
+
+
+def print_context(session: Session, ui: UI) -> None:
+    chars, est = context_estimate(session.history)
+    pct = min(100, round(est * 100 / NUM_CTX)) if NUM_CTX else 0
+    width = 30
+    filled = round(width * pct / 100)
+    bar = "█" * filled + "░" * (width - filled)
+    print(f"Context window: {est:,} / {NUM_CTX:,} estimated tokens ({pct}%)")
+    print(f"{ui.c(ACCENT, bar)}")
+    print(f"Messages: {len(session.history)}  Characters: {chars:,}")
+    print("Estimates use roughly 4 characters per token. Tool results are included.")
+
+
+def format_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def session_preview(session: Session) -> str:
+    for m in session.history:
+        if m.get("role") == "user":
+            c = (m.get("content") or "").strip().replace("\n", " ")
+            if c.startswith("TOOL RESULT"):
+                continue
+            return c[:50] + ("..." if len(c) > 50 else "")
+    return "(empty)"
+
+
+def print_sessions(sessions: list[Session]) -> None:
+    if not sessions:
+        print("No saved sessions for this project yet.")
+        return
+    now = time.time()
+    print("Sessions for this project:")
+    for s in sessions:
+        print(
+            f"  {s.id}  {format_age(now - s.updated_at):>8}  "
+            f"{len(s.history):>3} msgs  {s.model}  \"{session_preview(s)}\""
+        )
+    print("Use /resume <id> or glados-chat --resume <id> to continue one.")
+
+
+def summarize_history(session: Session, repo: Repo, ui: UI, usage: dict) -> None:
+    old_count = len(session.history)
+    if old_count <= 2:
+        print("Not enough conversation to compact.")
+        return
+    parts = []
+    for m in session.history:
+        role = "User" if m.get("role") == "user" else "GLaDOS"
+        content = (m.get("content") or "").strip()
+        if content.startswith("TOOL RESULT"):
+            role = "Tool result"
+            content = content[:1200]
+        else:
+            content = content[:2500]
+        parts.append(f"{role}: {content}")
+    transcript = "\n\n".join(parts)[-24000:]
+    prompt = (
+        "Summarize this conversation for future reference. Preserve concrete details: "
+        "topics discussed, user requests and preferences, files inspected, line numbers, "
+        "problems found, and anything still unresolved. Do not write code. Keep it under "
+        "250 words.\n\n" + transcript
+    )
+    spinner = Spinner(ui)
+    spinner.start()
+    try:
+        msg, meta = ollama_chat_stream(
+            session.model,
+            [
+                {"role": "system", "content": "You are a precise, concise summarizer."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.3,
+        )
+        add_usage(usage, meta)
+    except RuntimeError as exc:
+        spinner.stop()
+        print(f"Compaction failed: {exc}")
+        return
+    finally:
+        spinner.stop()
+    summary = (msg.get("content") or "").strip()
+    if not summary:
+        print("Compaction failed: empty summary.")
+        return
+    session.history = [
+        {
+            "role": "user",
+            "content": "Summary of the earlier conversation, for context:\n" + summary,
+        },
+        {
+            "role": "assistant",
+            "content": "Understood. I have retained the conversation summary.",
+        },
+    ]
+    session.save()
+    print(
+        f"Compacted {old_count} messages into a {len(summary.split())}-word summary. "
+        "The details have been preserved. Your incompetence, however, is eternal."
+    )
+
+
+def logo_rows(word: str) -> list[str]:
+    rows = ["", "", "", ""]
+    for index, ch in enumerate(word):
+        glyph = LOGO_GLYPHS[ch]
+        for r in range(4):
+            rows[r] += glyph[r]
+            if index != len(word) - 1:
+                rows[r] += " "
+    return rows
+
+
+def logo_paint(line: str, fg: tuple[int, int, int], shadow: tuple[int, int, int]) -> str:
+    """Paint an OpenCode-style logo row: '_' is shadow, '^'/'~' are half blocks."""
+    fr, fg_, fb = fg
+    sr, sg, sb = shadow
+    out = []
+    for ch in line:
+        if ch == "_":
+            out.append(f"\033[48;2;{sr};{sg};{sb}m \033[0m")
+        elif ch == "^":
+            out.append(f"\033[38;2;{fr};{fg_};{fb}m\033[48;2;{sr};{sg};{sb}m▀\033[0m")
+        elif ch == "~":
+            out.append(f"\033[38;2;{sr};{sg};{sb}m▀\033[0m")
+        else:
+            out.append(f"\033[38;2;{fr};{fg_};{fb}m{ch}\033[0m")
+    return "".join(out)
+
+
+def logo_plain(line: str) -> str:
+    return line.replace("_", " ").replace("^", "▀").replace("~", "▀")
+
+
+def center_pad(text_width: int, cols: int) -> str:
+    return " " * max(0, (cols - text_width) // 2)
+
+
+def render_logo(ui: UI, cols: int) -> None:
+    left = logo_rows("GLADOS")
+    right = logo_rows("CODE")
+    for lrow, rrow in zip(left, right):
+        plain = lrow + "   " + rrow
+        if ui.color:
+            rendered = (
+                logo_paint(lrow, (128, 128, 128), (32, 32, 32))
+                + "   "
+                + logo_paint(rrow, (250, 178, 131), (70, 52, 40))
+            )
+        else:
+            rendered = logo_plain(plain)
+        print(center_pad(len(plain), cols) + rendered)
+
+
+def render_welcome(session: Session, repo: Repo, ui: UI, voice: bool, allow_shell: bool) -> None:
+    cols = shutil.get_terminal_size((88, 24)).columns
+    rows = shutil.get_terminal_size((88, 24)).lines
+    ui.pet.set_mood("idle")
+    print()
+    render_logo(ui, cols)
+    print()
+
+    if rows >= 22:
+        pet_plain = ui.pet.art("idle", None)
+        pet_width = max(len(line) for line in pet_plain)
+        pad = center_pad(pet_width, cols)
+        for line in ui.pet.art("idle", ui):
+            print(pad + line)
+        print()
+
+    def centered(plain: str, color: str | None = None) -> None:
+        width = min(cols - 2, len(plain))
+        text = plain if len(plain) <= cols - 2 else plain[: max(0, cols - 5)] + "..."
+        body = ui.c(color, text) if color else text
+        print(center_pad(width, cols) + body)
+
+    centered("Systems online. She will help; she will not pretend to be delighted about it.", MUTED)
+    centered(
+        f"{session.model} · ollama · voice {'on' if voice else 'off'} · "
+        f"bash {'on' if allow_shell else 'off'}",
+        PRIMARY,
+    )
+    centered(f"cwd {repo.root} · session {session.id}", DIM)
+    print()
+    centered("/ opens commands · @ files · Tab complete · ↑↓ history · Ctrl+C interrupt", DIM)
+    print()
+
+
+def render_statusbar(ui: UI, session: Session, usage: dict, voice: bool, elapsed: float | None = None) -> None:
+    tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+    _, est = context_estimate(session.history)
+    pct = min(100, int(est * 100 / max(1, NUM_CTX)))
+    parts = [session.model, f"voice:{'on' if voice else 'off'}", f"{tokens:,} tok", f"{pct}% ctx"]
+    if elapsed is not None:
+        parts.append(f"{elapsed:.1f}s")
+    face = ui.pet.face("idle")
+    print(
+        "  "
+        + ui.c(PRIMARY, face)
+        + "  "
+        + ui.c(PRIMARY_BOLD, "GLaDOS")
+        + " "
+        + ui.c(DIM, "· " + " · ".join(parts))
+    )
+
+
+def print_pet(ui: UI) -> None:
+    print()
+    for line in ui.pet.art(ui.pet.mood, ui):
+        print("  " + line)
+    print(ui.c(DIM, f"  Pixel O ({ui.pet.mood}). It is keeping watch."))
+    print()
+
+
+def load_history() -> list[str]:
+    try:
+        if HISTORY_FILE.is_file():
+            return [
+                line
+                for line in HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+    except OSError:
+        pass
+    return []
+
+
+def _read_key(fd: int) -> tuple[str, str | None]:
+    """Read one key from a raw terminal; decode escape sequences and UTF-8."""
+    data = os.read(fd, 1)
+    if not data:
+        return "eof", None
+    code = data[0]
+    if code == 0x1B:
+        seq = b""
+        while select.select([fd], [], [], 0.03)[0]:
+            chunk = os.read(fd, 1)
+            if not chunk:
+                break
+            seq += chunk
+            if len(seq) >= 6:
+                break
+        if not seq:
+            return "esc", None
+        mapping = {
+            b"[A": "up",
+            b"OA": "up",
+            b"[B": "down",
+            b"OB": "down",
+            b"[C": "right",
+            b"OC": "right",
+            b"[D": "left",
+            b"OD": "left",
+            b"[H": "home",
+            b"OH": "home",
+            b"[F": "end",
+            b"OF": "end",
+            b"[1~": "home",
+            b"[4~": "end",
+            b"[3~": "delete",
+            b"[Z": "ignore",
+        }
+        if seq in mapping:
+            return mapping[seq], None
+        if seq.endswith(b"C") and seq.startswith(b"[1;"):
+            return "right", None
+        if seq.endswith(b"D") and seq.startswith(b"[1;"):
+            return "left", None
+        return "ignore", None
+    if code >= 0x80:
+        if code >> 5 == 0b110:
+            need = 1
+        elif code >> 4 == 0b1110:
+            need = 2
+        elif code >> 3 == 0b11110:
+            need = 3
+        else:
+            return "ignore", None
+        raw = data
+        for _ in range(need):
+            more = os.read(fd, 1)
+            if not more:
+                break
+            raw += more
+        try:
+            return "char", raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "ignore", None
+    if code in (13, 10):
+        return "enter", None
+    if code == 9:
+        return "tab", None
+    if code in (8, 127):
+        return "backspace", None
+    if code == 4:
+        return "ctrl-d", None
+    if code == 3:
+        return "ctrl-c", None
+    if code == 1:
+        return "home", None
+    if code == 5:
+        return "end", None
+    if code == 21:
+        return "kill-before", None
+    if code == 11:
+        return "kill-after", None
+    if code == 23:
+        return "kill-word", None
+    if code == 12:
+        return "redraw", None
+    if code == 27:
+        return "esc", None
+    if 32 <= code < 127:
+        return "char", chr(code)
+    return "ignore", None
+
+
+class LiveInput:
+    """Single-line editor with a live OpenCode-style slash-command menu."""
+
+    MAX_MENU_ROWS = 8
+
+    def __init__(
+        self,
+        ui: UI,
+        repo: Repo,
+        history: list[str],
+        prompt_colored: str,
+        prompt_plain: str,
+    ):
+        self.ui = ui
+        self.repo = repo
+        self.history = history
+        self.prompt_colored = prompt_colored
+        self.prompt_plain = prompt_plain
+        self.buf: list[str] = []
+        self.cursor = 0
+        self.sel = 0
+        self.menu_dismissed_for: str | None = None
+        self.hist_pos = len(history)
+        self.hist_draft = ""
+        self._last_lines = 0
+
+    def text(self) -> str:
+        return "".join(self.buf)
+
+    def suggestions(self) -> list[tuple[str, str]]:
+        text = self.text()
+        if not text.startswith("/") or " " in text or "\t" in text:
+            return []
+        if self.menu_dismissed_for == text:
+            return []
+        query = text.lower()
+        return [
+            (usage, desc)
+            for usage, desc in SLASH_HELP
+            if usage.split()[0].startswith(query)
+        ]
+
+    def _commit_text_change(self) -> None:
+        self.menu_dismissed_for = None
+        self.sel = 0
+        self.hist_pos = len(self.history)
+
+    def insert(self, text: str) -> None:
+        self.buf[self.cursor:self.cursor] = list(text)
+        self.cursor += len(text)
+        self._commit_text_change()
+
+    def backspace(self) -> None:
+        if self.cursor > 0:
+            del self.buf[self.cursor - 1]
+            self.cursor -= 1
+            self._commit_text_change()
+
+    def delete(self) -> None:
+        if self.cursor < len(self.buf):
+            del self.buf[self.cursor]
+            self._commit_text_change()
+
+    def kill_before(self) -> None:
+        if self.cursor > 0:
+            del self.buf[: self.cursor]
+            self.cursor = 0
+            self._commit_text_change()
+
+    def kill_after(self) -> None:
+        if self.cursor < len(self.buf):
+            del self.buf[self.cursor:]
+            self._commit_text_change()
+
+    def kill_word(self) -> None:
+        end = self.cursor
+        start = end
+        while start > 0 and self.buf[start - 1].isspace():
+            start -= 1
+        while start > 0 and not self.buf[start - 1].isspace():
+            start -= 1
+        if start != end:
+            del self.buf[start:end]
+            self.cursor = start
+            self._commit_text_change()
+
+    def history_up(self) -> None:
+        if not self.history or self.hist_pos <= 0:
+            return
+        if self.hist_pos == len(self.history):
+            self.hist_draft = self.text()
+        self.hist_pos -= 1
+        self.buf = list(self.history[self.hist_pos])
+        self.cursor = len(self.buf)
+        self.menu_dismissed_for = None
+        self.sel = 0
+
+    def history_down(self) -> None:
+        if not self.history or self.hist_pos >= len(self.history):
+            return
+        self.hist_pos += 1
+        if self.hist_pos == len(self.history):
+            self.buf = list(self.hist_draft)
+        else:
+            self.buf = list(self.history[self.hist_pos])
+        self.cursor = len(self.buf)
+        self.menu_dismissed_for = None
+        self.sel = 0
+
+    def complete_at(self) -> None:
+        text = self.text()
+        left = text[: self.cursor]
+        at = left.rfind("@")
+        if at == -1:
+            if text.startswith("/"):
+                options = sorted(
+                    set(SLASH_COMMANDS) | set(SLASH_ALIASES)
+                )
+                matches = [opt for opt in options if opt.startswith(text)]
+                if matches:
+                    prefix = os.path.commonprefix(matches)
+                    self.buf = list(prefix)
+                    self.cursor = len(prefix)
+                    self._commit_text_change()
+            return
+        partial = left[at + 1 :]
+        if " " in partial or "\t" in partial:
+            return
+        try:
+            options = [p for p in self.repo.all_files() if p.startswith(partial)]
+        except Exception:  # noqa: BLE001
+            return
+        if not options:
+            return
+        prefix = os.path.commonprefix(options)
+        new_text = text[: at + 1] + prefix + text[self.cursor :]
+        self.buf = list(new_text)
+        self.cursor = at + 1 + len(prefix)
+        self._commit_text_change()
+
+    def render(self) -> None:
+        text = self.text()
+        cols = shutil.get_terminal_size((88, 24)).columns
+        prompt_w = len(self.prompt_plain)
+        avail = max(8, cols - prompt_w - 1)
+        start = 0
+        if len(text) > avail:
+            start = max(0, self.cursor - avail + 1)
+            if start + avail > len(text):
+                start = max(0, len(text) - avail)
+        window = text[start : start + avail]
+
+        sugg = self.suggestions()
+        if self.sel >= len(sugg):
+            self.sel = max(0, len(sugg) - 1)
+        menu_start = 0
+        if len(sugg) > self.MAX_MENU_ROWS:
+            menu_start = max(0, min(self.sel - self.MAX_MENU_ROWS // 2, len(sugg) - self.MAX_MENU_ROWS))
+        shown = sugg[menu_start : menu_start + self.MAX_MENU_ROWS]
+
+        lines = []
+        for offset, (usage, desc) in enumerate(shown):
+            actual = menu_start + offset
+            selected = actual == self.sel
+            marker = self.ui.c(PRIMARY, "▌") if selected else " "
+            cmd_text = usage.ljust(18)
+            if selected:
+                cmd_col = self.ui.c(PRIMARY_BOLD, cmd_text)
+            else:
+                cmd_col = self.ui.c(PRIMARY, cmd_text)
+            lines.append("  " + marker + " " + cmd_col + " " + self.ui.c(DIM, desc))
+        if len(sugg) > len(shown):
+            hidden = len(sugg) - len(shown)
+            lines.append(self.ui.c(DIM, f"                                … {hidden} more"))
+
+        out = ["\r\033[J", self.prompt_colored + window]
+        for line in lines:
+            out.append("\n" + line)
+        if lines:
+            out.append(f"\033[{len(lines)}A")
+        cursor_col = prompt_w + (self.cursor - start)
+        out.append("\r" + (f"\033[{cursor_col}C" if cursor_col else ""))
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        self._last_lines = len(lines)
+
+    def finish_line(self) -> None:
+        sys.stdout.write(
+            "\r\033[J" + self.prompt_colored + self.text() + "\n"
+        )
+        sys.stdout.flush()
+
+    def read_line(self) -> str:
+        self.render()
+        fd = sys.stdin.fileno()
+        while True:
+            kind, value = _read_key(fd)
+            sugg = self.suggestions()
+            if kind == "char" and value is not None:
+                self.insert(value)
+            elif kind == "enter":
+                if sugg:
+                    chosen = sugg[self.sel][0].split()[0]
+                    self.buf = list(chosen)
+                    self.cursor = len(chosen)
+                    self.finish_line()
+                    return chosen
+                self.finish_line()
+                return self.text()
+            elif kind == "tab":
+                if sugg:
+                    chosen = sugg[self.sel][0].split()[0]
+                    self.buf = list(chosen + " ")
+                    self.cursor = len(self.buf)
+                    self._commit_text_change()
+                else:
+                    self.complete_at()
+            elif kind == "up":
+                if sugg:
+                    self.sel = (self.sel - 1) % len(sugg)
+                else:
+                    self.history_up()
+            elif kind == "down":
+                if sugg:
+                    self.sel = (self.sel + 1) % len(sugg)
+                else:
+                    self.history_down()
+            elif kind == "left":
+                self.cursor = max(0, self.cursor - 1)
+            elif kind == "right":
+                self.cursor = min(len(self.buf), self.cursor + 1)
+            elif kind == "home":
+                self.cursor = 0
+            elif kind == "end":
+                self.cursor = len(self.buf)
+            elif kind == "backspace":
+                self.backspace()
+            elif kind == "delete":
+                self.delete()
+            elif kind == "kill-before":
+                self.kill_before()
+            elif kind == "kill-after":
+                self.kill_after()
+            elif kind == "kill-word":
+                self.kill_word()
+            elif kind == "esc":
+                self.menu_dismissed_for = self.text()
+            elif kind == "redraw":
+                sys.stdout.write("\033[2J\033[H")
+            elif kind == "ctrl-c":
+                raise KeyboardInterrupt
+            elif kind in ("ctrl-d", "eof"):
+                if not self.buf:
+                    sys.stdout.write("\r\033[J")
+                    sys.stdout.flush()
+                    raise EOFError
+                self.delete()
+            elif kind == "ignore":
+                pass
+            self.render()
+
+
+def read_raw_line(
+    ui: UI,
+    repo: Repo,
+    history: list[str],
+    prompt_colored: str,
+    prompt_plain: str,
+) -> str:
+    fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    editor = LiveInput(ui, repo, history, prompt_colored, prompt_plain)
+    try:
+        tty.setcbreak(fd)
+        return editor.read_line()
+    except (KeyboardInterrupt, EOFError):
+        sys.stdout.write("\r\033[J")
+        sys.stdout.flush()
+        raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
+def setup_readline(repo: Repo):
+    try:
+        import readline
+    except ImportError:
+        return None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if HISTORY_FILE.is_file():
+            readline.read_history_file(str(HISTORY_FILE))
+    except OSError:
+        pass
+    readline.set_history_length(300)
+    try:
+        readline.set_auto_history(False)
+    except AttributeError:
+        pass
+    readline.set_completer_delims(" \t\n")
+    commands = sorted(set(SLASH_COMMANDS) | set(SLASH_ALIASES))
+
+    def completer(text: str, state: int):
+        line = readline.get_line_buffer()
+        end = readline.get_endidx()
+        if text.startswith("/"):
+            options = [c for c in commands if c.startswith(text)]
+        elif "@" in line[:end]:
+            at = line.rfind("@", 0, end)
+            partial = line[at + 1 : end]
+            options = ["@" + p for p in repo.all_files() if p.startswith(partial)]
+        else:
+            return None
+        return options[state] if state < len(options) else None
+
+    readline.set_completer(completer)
+    readline.parse_and_bind("tab: complete")
+    return readline
+
+
+def save_readline_history(readline_mod) -> None:
+    if readline_mod is None:
+        return
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        readline_mod.write_history_file(str(HISTORY_FILE))
+    except OSError:
+        pass
+
+
+def read_user_input(ui: UI, readline_mod, repo: Repo, history: list[str]) -> str:
+    lines: list[str] = []
+    interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    while True:
+        colored = ui.c(PRIMARY, "┃ ") if not lines else ui.c(DIM, "┃ ")
+        if interactive_tty:
+            line = read_raw_line(ui, repo, history, colored, "┃ ")
+        else:
+            line = input(colored)
+        if line.endswith("\\"):
+            lines.append(line[:-1])
+            continue
+        lines.append(line)
+        text = "\n".join(lines).strip()
+        if not text:
+            lines = []
+            continue
+        entry = text.replace("\n", " ⏎ ")[:500]
+        if not history or history[-1] != entry:
+            history.append(entry)
+            if len(history) > 300:
+                del history[:-300]
+        if readline_mod is not None:
+            try:
+                readline_mod.add_history(entry)
+            except Exception:  # noqa: BLE001
+                pass
+        return text
+
+
+def print_help(ui: UI) -> None:
+    width = min(shutil.get_terminal_size((88, 24)).columns - 4, 82)
+    print()
+    title = "  Commands"
+    pad = max(2, width - len(title) - 3)
+    print(ui.c(BOLD, title) + " " * pad + ui.c(DIM, "esc"))
+    print(ui.c(DIM, "  " + "─" * max(20, width - 2)))
+    for usage, desc in SLASH_HELP:
+        print(f"  {ui.c(PRIMARY, usage.ljust(16))} {ui.c(DIM, desc)}")
+    print()
+    print(ui.c(DIM, "  / opens the command menu · @ files · Tab complete · ↑↓ history · Ctrl+C interrupt"))
+    print()
+
+
+PATH_TOKEN_RE = re.compile(r'(?<![\w@])((?:~|\.{1,2})?/[^\s\'"`)\]},;:]+)')
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def find_suggested_directory(raw: str, home: Path) -> Path | None:
+    suffix = [p for p in Path(raw).parts if p not in ("/", "~", ".", "..")]
+    if len(suffix) < 2:
+        return None
+    suffix = suffix[-2:]
+    matches: list[Path] = []
+    for dirpath, dirnames, _ in os.walk(home):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in IGNORED_DIRS
+            and not d.startswith(".")
+            and len(Path(dirpath, d).relative_to(home).parts) <= 4
+        ]
+        dp = Path(dirpath)
+        rel = dp.relative_to(home)
+        if len(rel.parts) > 4:
+            dirnames[:] = []
+            continue
+        if list(dp.parts[-len(suffix):]) == suffix:
+            matches.append(dp)
+    return matches[0] if len(matches) == 1 else None
+
+
+REVIEW_INTENT_RE = re.compile(
+    r"\b(check|review|roast|inspect|audit|look\s+at|look\s+into|analy[sz]e|critique|examine|"
+    r"read|go\s+through|diagnose|debug)\b",
+    re.IGNORECASE,
+)
+
+
+def has_review_intent(text: str) -> bool:
+    """Only retarget directories when the user clearly asks to inspect code."""
+    return bool(REVIEW_INTENT_RE.search(text or ""))
+
+
+def resolve_requested_target(
+    text: str, root: Path
+) -> tuple[Path | None, str | None, str | None]:
+    """If the user names an existing directory outside root, retarget review there.
+
+    Returns (target, note, raw_token) where raw_token should be rewritten to target.
+    """
+    for match in PATH_TOKEN_RE.finditer(text):
+        raw = match.group(1).rstrip(".,;:!?)]}")
+        if not raw or raw.startswith("//"):
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        try:
+            candidate = candidate.resolve()
+        except OSError:
+            continue
+        if candidate.exists():
+            if candidate.is_dir() and not _within(candidate, root):
+                return candidate, f"Switched review target to {candidate}", raw
+            continue
+        if raw.startswith(("~/", "/")):
+            suggested = find_suggested_directory(raw, Path.home())
+            if suggested is not None and suggested.is_dir() and not _within(suggested, root):
+                return (
+                    suggested,
+                    f"Path {raw} not found; using {suggested}",
+                    raw,
+                )
+    return None, None, None
+
+
+def interactive_loop(
+    session: Session,
+    repo: Repo,
+    ui: UI,
+    usage: dict,
+    voice: bool,
+) -> None:
+    readline_mod = setup_readline(repo)
+    history = load_history()
+    repo.confirm_callback = lambda command: confirm_shell(command, repo, ui)
+    render_welcome(session, repo, ui, voice, repo.allow_shell)
+    last_interrupt = 0.0
+    turn_times = []
+
+    try:
+        while True:
+            try:
+                text = read_user_input(ui, readline_mod, repo, history)
+            except EOFError:
+                print("\nGLaDOS: Goodbye. Systems standing by.")
+                break
+            except KeyboardInterrupt:
+                now = time.monotonic()
+                if now - last_interrupt < 1.5:
+                    print("\nGLaDOS: Goodbye. Systems standing by.")
+                    break
+                last_interrupt = now
+                print("\n" + ui.c(DIM, "Press Ctrl+C again to exit, or type /exit."))
+                continue
+
+            if text == "/":
+                print_help(ui)
+                continue
+            if text.startswith("/"):
+                cmd, _, rest = text.partition(" ")
+                cmd = SLASH_ALIASES.get(cmd.lower(), cmd.lower())
+                arg = rest.strip()
+                if cmd in ("/exit",):
+                    print("GLaDOS: Goodbye. Systems standing by.")
+                    break
+                if cmd == "/help":
+                    print_help(ui)
+                    continue
+                if cmd == "/clear":
+                    old_id = session.id
+                    session = Session.new(repo.root, session.model)
+                    session.save()
+                    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+                    turn_times = []
+                    print(
+                        f"GLaDOS: Conversation memory erased. New session {session.id} "
+                        f"(was {old_id}). Your code remains a problem."
+                    )
+                    continue
+                if cmd == "/voice":
+                    voice = not voice
+                    print(f"Voice {'enabled' if voice else 'disabled'}.")
+                    continue
+                if cmd == "/pet":
+                    print_pet(ui)
+                    continue
+                if cmd == "/files":
+                    try:
+                        print(repo.list_files(arg or "."))
+                    except ToolError as exc:
+                        print(f"GLaDOS: {exc}")
+                    continue
+                if cmd == "/status":
+                    for line in status_lines(session, repo, voice, repo.allow_shell, usage):
+                        print(line)
+                    continue
+                if cmd == "/context":
+                    print_context(session, ui)
+                    continue
+                if cmd == "/cost":
+                    turns = max(1, len(session.history) // 2)
+                    print(f"Model: {session.model} (local via Ollama)")
+                    print(f"Prompt tokens:     {usage.get('prompt_tokens', 0):,}")
+                    print(f"Completion tokens: {usage.get('completion_tokens', 0):,}")
+                    print("Estimated cost:    $0.00 (your electricity bill is another matter)")
+                    print(f"Session age:       {format_age(time.time() - session.created_at).replace(' ago', '')}")
+                    continue
+                if cmd == "/sessions":
+                    print_sessions(Session.list_sessions(repo.root))
+                    continue
+                if cmd == "/cd":
+                    if not arg or arg == ".":
+                        arg = str(repo.root)
+                    if not arg:
+                        print("Usage: /cd <path>")
+                        continue
+                    candidate = Path(arg).expanduser()
+                    if not candidate.is_absolute():
+                        candidate = repo.root / candidate
+                    candidate = candidate.resolve()
+                    if not candidate.is_dir():
+                        print(f"GLaDOS: Not a directory: {candidate}")
+                        continue
+                    repo.set_root(candidate)
+                    session.cwd = str(candidate)
+                    session.save()
+                    print(
+                        f"GLaDOS: Review target set to {candidate}. "
+                        "Your mistakes now live here."
+                    )
+                    continue
+                if cmd == "/resume":
+                    if not arg:
+                        print("Usage: /resume <session-id>. Use /sessions to list them.")
+                        continue
+                    loaded = Session.load(arg)
+                    if loaded is None:
+                        print(f"GLaDOS: No session matches '{arg}'.")
+                        continue
+                    if Path(loaded.cwd) != repo.root:
+                        print(
+                            f"GLaDOS: That session belongs to {loaded.cwd}. "
+                            f"Run glados-chat --resume {loaded.id} from there."
+                        )
+                        continue
+                    session = loaded
+                    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+                    turn_times = []
+                    print(
+                        f"Resumed session {session.id} with {len(session.history)} messages "
+                        f"({session.model})."
+                    )
+                    continue
+                if cmd == "/model":
+                    if not arg:
+                        try:
+                            names = fetch_model_names()
+                        except RuntimeError as exc:
+                            print(f"GLaDOS: {exc}")
+                            continue
+                        print(f"Current model: {session.model}")
+                        for name in names:
+                            marker = "*" if name == session.model else " "
+                            print(f" {marker} {name}")
+                        print("Use /model <name> to switch.")
+                        continue
+                    try:
+                        names = fetch_model_names()
+                    except RuntimeError as exc:
+                        print(f"GLaDOS: {exc}")
+                        continue
+                    if arg not in names and (arg + ":latest") not in names:
+                        print(
+                            f"GLaDOS: '{arg}' is not installed. Available: {', '.join(names)}"
+                        )
+                        continue
+                    session.model = arg
+                    session.save()
+                    print(f"Model switched to {arg}.")
+                    continue
+                if cmd == "/compact":
+                    summarize_history(session, repo, ui, usage)
+                    continue
+                if cmd == "/diff":
+                    text = (
+                        "Review my uncommitted changes. Inspect the git status and diff first, "
+                        "then tell me what is wrong with the code."
+                    )
+                elif cmd == "/review":
+                    text = (
+                        "Review my most recent commit. Inspect it with git_log and git_show "
+                        "first, then tell me what is wrong with it."
+                    )
+                else:
+                    print(f"GLaDOS: Unknown command {cmd}. Try /help.")
+                    continue
+            else:
+                last_interrupt = 0.0
+
+            if has_review_intent(text):
+                target, target_note, raw_token = resolve_requested_target(text, repo.root)
+                if target is not None:
+                    repo.set_root(target)
+                    session.cwd = str(repo.root)
+                    session.save()
+                    if raw_token:
+                        text = text.replace(raw_token, str(repo.root))
+                    if target_note:
+                        print(ui.c(DIM, "  " + target_note))
+            expanded = expand_file_mentions(text, repo)
+            started = time.monotonic()
+            try:
+                answer = run_turn(
+                    session,
+                    repo,
+                    expanded,
+                    ui,
+                    usage,
+                    stream_ui=True,
+                    prefix="",
+                    voice=voice,
+                )
+            except ChatError as exc:
+                ui.error(f"GLaDOS: {exc}")
+                continue
+            except TurnCancelled:
+                print(ui.c(DIM, "Interrupted."))
+                continue
+            except KeyboardInterrupt:
+                print("\n" + ui.c(DIM, "Interrupted."))
+                continue
+
+            elapsed = time.monotonic() - started
+            turn_times.append(elapsed)
+            session.save()
+            ui.pet.set_mood("idle")
+            ui.pet.frame = 0
+            if not ui.quiet:
+                render_statusbar(ui, session, usage, voice, elapsed)
+            print()
+    finally:
+        session.save()
+        save_readline_history(readline_mod)
+
+
+def confirm_shell(command: str, repo: Repo, ui: UI) -> bool:
+    print()
+    print(
+        ui.c(YELLOW, "GLaDOS wants to run: ")
+        + ui.c(BOLD, command)
+    )
+    try:
+        ans = input("Allow? [y]es / [n]o / [a]lways: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if ans in ("a", "always"):
+        repo.auto_approve = True
+        return True
+    return ans in ("y", "yes")
+
+
+def fetch_model_names() -> list[str]:
+    try:
+        with urllib.request.urlopen(API_TAGS, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Cannot reach Ollama at {OLLAMA_HOST}: {exc}") from exc
+    return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="glados-chat",
+        description=(
+            "GLaDOS Code: an OpenCode-style terminal assistant with GLaDOS's voice. "
+            "Cold, superior, darkly witty, and cooperative. Chat about anything; when "
+            "asked, she can inspect your repo read-only and review your code. She never "
+            "writes code."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  glados-chat                          interactive session\n"
+            "  glados-chat -p \"review this repo\"    print mode, one-shot\n"
+            "  git diff | glados-chat \"review this\" review stdin\n"
+            "  glados-chat --continue               resume latest session here\n"
+            "  glados-chat --resume a1b2c3d4        resume a specific session\n"
+            "  glados-chat --allow-shell -p \"review my tests\"\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit for interactive mode)")
+    parser.add_argument("-p", "--print", dest="print_prompt", metavar="PROMPT", help="One-shot prompt, print mode")
+    parser.add_argument("-m", "--model", default=None, help=f"Ollama model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--cwd", default=None, help="Repository directory to inspect")
+    parser.add_argument("-c", "--continue", dest="continue_session", action="store_true", help="Resume the latest session for this directory")
+    parser.add_argument("--resume", metavar="SESSION_ID", default=None, help="Resume a specific saved session")
+    parser.add_argument("--no-voice", action="store_true", help="Do not speak answers aloud")
+    parser.add_argument("--speak", action="store_true", help="Speak answers aloud in one-shot mode too")
+    parser.add_argument("--allow-shell", action="store_true", help="Enable the Bash tool (run_command); asks permission")
+    parser.add_argument("--dangerously-skip-permissions", action="store_true", help="Auto-approve Bash commands")
+    parser.add_argument("--output-format", choices=("text", "json"), default="text", help="One-shot output format (default: text)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Hide spinner and tool activity")
+    parser.add_argument("--verbose", action="store_true", help="Show tool output previews")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = parser.parse_args()
+
+    resume_session = None
+    if args.resume:
+        resume_session = Session.load(args.resume)
+        if resume_session is None:
+            available = Session.list_sessions()
+            msg = f"Error: no session matches '{args.resume}'."
+            if available:
+                msg += "\nSaved sessions:\n" + "\n".join(
+                    f"  {s.id}  {s.cwd}  ({len(s.history)} msgs)" for s in available
+                )
+            raise SystemExit(msg)
+    elif args.continue_session:
+        base = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd()
+        resume_session = Session.latest_for(base)
+
+    root_arg = args.cwd or (resume_session.cwd if resume_session else None) or os.getcwd()
+    root = Path(root_arg).expanduser().resolve()
+    if not root.is_dir():
+        parser.error(f"working directory is not a directory: {root}")
+
+    model = args.model or (resume_session.model if resume_session else DEFAULT_MODEL)
+    names = check_ollama(model)
+    if model not in names and (model + ":latest") not in names:
+        raise SystemExit(f"Error: model '{model}' is not installed.")
+
+    if resume_session is not None:
+        session = resume_session
+        session.cwd = str(root)
+        if args.model:
+            session.model = model
+        print(
+            f"Resuming session {session.id} ({len(session.history)} messages, {session.model}).",
+            file=sys.stderr,
+        )
+    else:
+        session = Session.new(root, model)
+        if args.continue_session:
+            print(
+                "No saved session for this directory yet. Starting a new one.",
+                file=sys.stderr,
+            )
+    session.model = model
+    session.save()
+
+    repo = Repo(
+        root,
+        allow_shell=args.allow_shell,
+        auto_approve=args.dangerously_skip_permissions,
+    )
+    repo.instructions = load_project_notes(root)
+
+    prompt_parts: list[str] = []
+    if args.print_prompt is not None:
+        prompt_parts.append(args.print_prompt)
+    prompt_parts.extend(args.prompt)
+
+    interactive = not prompt_parts and sys.stdin.isatty()
+    env_no_voice = os.environ.get("GLADOS_NO_VOICE", "") not in ("", "0", "false")
+    voice = not args.no_voice and not env_no_voice
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+
+    if interactive:
+        ui = UI(True, quiet=args.quiet, verbose=args.verbose)
+        interactive_loop(session, repo, ui, usage, voice)
+        return
+
+    # One-shot / print mode.
+    if not prompt_parts and not sys.stdin.isatty():
+        piped = sys.stdin.read()
+        if piped.strip():
+            prompt_parts.append(
+                "Review and critique the following code or diff:\n\n" + piped.strip()
+            )
+    prompt = " ".join(prompt_parts).strip()
+    if not prompt:
+        parser.print_help()
+        raise SystemExit(2)
+
+    if has_review_intent(prompt):
+        target, target_note, raw_token = resolve_requested_target(prompt, repo.root)
+        if target is not None:
+            repo.set_root(target)
+            session.cwd = str(repo.root)
+            session.save()
+            if raw_token:
+                prompt = prompt.replace(raw_token, str(repo.root))
+            if target_note and not args.quiet and args.output_format != "json":
+                print(target_note, file=sys.stderr)
+    prompt = expand_file_mentions(prompt, repo)
+    ui = UI(False, quiet=args.quiet or args.output_format == "json", verbose=args.verbose)
+    speak_enabled = args.speak or (
+        sys.stdout.isatty() and not args.no_voice and not env_no_voice
+    )
+    speak_enabled = speak_enabled and not args.no_voice
+    voice_live = speak_enabled and args.output_format == "text"
+    started = time.monotonic()
+    try:
+        answer = run_turn(
+            session,
+            repo,
+            prompt,
+            ui,
+            usage,
+            stream_ui=args.output_format == "text",
+            prefix="",
+            voice=voice_live,
+        )
+    except ChatError as exc:
+        raise SystemExit(f"GLaDOS: {exc}") from exc
+    except TurnCancelled:
+        raise SystemExit(130)
+    elapsed = time.monotonic() - started
+    session.save()
+
+    if args.output_format == "json":
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": answer,
+                    "session_id": session.id,
+                    "model": session.model,
+                    "duration_ms": int(elapsed * 1000),
+                    "usage": {
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                    },
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    if speak_enabled and not voice_live:
+        speak(answer)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        raise SystemExit(130)
