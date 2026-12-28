@@ -1,0 +1,7 @@
+# Voice models are downloaded with ./fetch-models.sh
+voices/*.onnx
+
+# Generated audio
+glados.wav
+calm.mp3
+*.wav.tmp
