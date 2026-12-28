@@ -61,6 +61,27 @@ it is pronounced correctly instead of letter-by-letter.
   room reflection, loudness to -16 LUFS.
 - **none** / `--raw`: straight model output, no effects.
 
+## Kdenlive add-on
+
+The [`kdenlive/`](kdenlive/) folder contains an add-on for Kdenlive that adds:
+
+- **Clip Jobs** in the bin clip context menu: **GLaDOS Voice (Portal)** and
+  **GLaDOS Voice (Heavy)**. They render the same FFmpeg effect chains as
+  `glados` to new mono 44.1 kHz WAV files next to the source clip
+  (`speech.wav` → `speech.glados.wav` / `speech.glados-heavy.wav`) and add
+  them to a `GLaDOS Voice` bin folder.
+- **Effect templates** in the Effects panel: **GLaDOS Voice (Portal)** and
+  **GLaDOS Voice (Heavy)** for live, editable effects on timeline clips.
+
+Install per-user:
+
+```bash
+./kdenlive/install.sh
+```
+
+Then restart Kdenlive. See [`kdenlive/README.md`](kdenlive/README.md) for
+details and uninstall instructions.
+
 ## Samples
 
 - `samples/01_welcome.wav`, `02_science.wav`, `03_companion_cube.wav` - default voice

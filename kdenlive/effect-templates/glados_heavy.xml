@@ -1,0 +1,51 @@
+<?xml version="1.0"?>
+<!DOCTYPE kpartgui>
+<effectgroup id="glados_heavy" parentIn="1" type="customAudio">
+    <name>GLaDOS Voice (Heavy)</name>
+    <description>GLaDOS-style cold, robotic voice: slightly lowered pitch, cold EQ, heavier compression and loudness normalization. For the exact FFmpeg chain (including ring modulation and room echo), use the GLaDOS Voice clip job.</description>
+    <effect id="rbpitch">
+        <property name="pitchscale">0.96</property>
+    </effect>
+    <effect id="avfilter.highpass">
+        <property name="av.f">90</property>
+    </effect>
+    <effect id="avfilter.equalizer">
+        <property name="av.f">280</property>
+        <property name="av.t">q</property>
+        <property name="av.w">1.0</property>
+        <property name="av.g">-1.5</property>
+    </effect>
+    <effect id="avfilter.equalizer">
+        <property name="av.f">1100</property>
+        <property name="av.t">q</property>
+        <property name="av.w">1.4</property>
+        <property name="av.g">1.0</property>
+    </effect>
+    <effect id="avfilter.equalizer">
+        <property name="av.f">3000</property>
+        <property name="av.t">q</property>
+        <property name="av.w">1.2</property>
+        <property name="av.g">2.0</property>
+    </effect>
+    <effect id="avfilter.treble">
+        <property name="av.f">7500</property>
+        <property name="av.g">1.0</property>
+    </effect>
+    <effect id="avfilter.compand">
+        <property name="av.attacks">0.006</property>
+        <property name="av.decays">0.16</property>
+        <property name="av.points">-70/-70|-20/-20|0/-13.75</property>
+        <property name="av.soft-knee">2.8</property>
+        <property name="av.gain">3.5</property>
+        <property name="av.volume">-90</property>
+    </effect>
+    <effect id="dynamic_loudness">
+        <property name="target_loudness">-16</property>
+    </effect>
+    <effect id="avfilter.alimiter">
+        <property name="av.limit">0.84</property>
+        <property name="av.level">0</property>
+        <property name="av.attack">5</property>
+        <property name="av.release">50</property>
+    </effect>
+</effectgroup>
